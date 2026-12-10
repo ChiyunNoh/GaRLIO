@@ -109,9 +109,10 @@ std::unique_ptr<message_filters::Subscriber<sensor_msgs::PointCloud2>> radar_sub
 std::unique_ptr<message_filters::Synchronizer<ApproxSyncPolicy>> sync_RL;
 
 std::deque<double> timeBuf;
-std::deque<pcl::PointCloud<PointType>::Ptr> lidarBuf;
 std::deque<pcl::PointCloud<RadarPointCloudType>::Ptr> radarBuf;
-std::deque<pcl::PointCloud<pcl::PointXYZ>::Ptr> radar_outlier_Buf;
+std::deque<std::pair<double, pcl::PointCloud<pcl::PointXYZ>::Ptr>> radar_outlier_Buf;
+// The filtered PCL topic can round its timestamp to microseconds.
+constexpr double radar_timestamp_tolerance = 2e-6;
 
 
 std::deque<PointBufferType> point_buffer;
@@ -468,7 +469,6 @@ void laserCloudFeatsHandler(const sensor_msgs::PointCloud2ConstPtr &laserCloudMs
 	mBuf.lock();
 	if (laserCloudMsg->header.stamp.toSec() < last_lidar_time) {
 		ROS_ERROR("lidar loop back, clear buffer");
-		lidarBuf.clear();
 		point_buffer.clear();
 	}
 	pcl::PointCloud<PointType>::Ptr lidarcloudTemp(new pcl::PointCloud<PointType>());
@@ -486,8 +486,6 @@ void laserCloudFeatsHandler(const sensor_msgs::PointCloud2ConstPtr &laserCloudMs
 	if (last_radar_time == 0) last_radar_time = laserCloudMsg->header.stamp.toSec();
 
 
-	lidarBuf.push_back(lidarcloudTemp);
-
 	last_lidar_time = laserCloudMsg->header.stamp.toSec();
 	mBuf.unlock();
 	sigBuf.notify_all();
@@ -499,6 +497,7 @@ void radarCallback(const sensor_msgs::PointCloud2ConstPtr &radarCloudMsg)
 	if (radarCloudMsg->header.stamp.toSec() < last_radar_time) {
 		ROS_ERROR("radar loop back, clear buffer");
 		radarBuf.clear();
+		timeBuf.clear();
 	}
 	pcl::PointCloud<RadarPointCloudType>::Ptr radarcloudTemp(new pcl::PointCloud<RadarPointCloudType>());
 	pcl::fromROSMsg(*radarCloudMsg, *radarcloudTemp);
@@ -513,9 +512,10 @@ void radarCallback(const sensor_msgs::PointCloud2ConstPtr &radarCloudMsg)
 void radar_outlier_Callback(const sensor_msgs::PointCloud2ConstPtr &radarCloudMsg)
 {
 	mBuf.lock();
-	if (radarCloudMsg->header.stamp.toSec() < last_radar_time) {
-		ROS_ERROR("radar loop back, clear buffer");
-		radar_outlier_Buf.clear();
+	const double stamp = radarCloudMsg->header.stamp.toSec();
+	if (stamp < last_radar_time - radar_timestamp_tolerance) {
+		mBuf.unlock();
+		return;
 	}
 	pcl::PointCloud<pcl::PointXYZ>::Ptr radarcloudTemp(new pcl::PointCloud<pcl::PointXYZ>());
 	pcl::fromROSMsg(*radarCloudMsg, *radarcloudTemp);
@@ -526,7 +526,7 @@ void radar_outlier_Callback(const sensor_msgs::PointCloud2ConstPtr &radarCloudMs
 	Eigen::Matrix4f T_r2l_float = T_r2l.cast<float>();
     pcl::transformPointCloud(*radarcloudTemp, *radarcloudTransformed, T_r2l_float.inverse());
 
-	radar_outlier_Buf.push_back(radarcloudTransformed);
+	radar_outlier_Buf.emplace_back(stamp, radarcloudTransformed);
 
 	mBuf.unlock();
 	sigBuf.notify_all();
@@ -617,11 +617,21 @@ bool sync_messages(MeasureGroup &meas) {
     {
         timeBuf.pop_front();
         radarBuf.pop_front();
-		radar_outlier_Buf.pop_front();
         if (imuBuf.empty() || radarBuf.empty() || timeBuf.empty() || point_buffer.empty())
             return false;
     }
 	
+    const double radar_stamp = timeBuf.front();
+    while (!radar_outlier_Buf.empty() &&
+           radar_outlier_Buf.front().first < radar_stamp - radar_timestamp_tolerance) {
+        radar_outlier_Buf.pop_front();
+    }
+    if (radar_outlier_Buf.empty()) {
+        return false;
+    }
+    const bool matching_outliers =
+        radar_outlier_Buf.front().first <= radar_stamp + radar_timestamp_tolerance;
+
     meas.imu.clear();
 	double imu_time = imuBuf.front()->header.stamp.toSec();
 	while (!imuBuf.empty() && imu_time < timeBuf.front()) {
@@ -691,10 +701,14 @@ bool sync_messages(MeasureGroup &meas) {
 
 	meas.lidar = cloud;
 	meas.radar = radarBuf.front();
-	meas.radar_outlier = radar_outlier_Buf.front();
-	
+	if (matching_outliers) {
+		meas.radar_outlier = radar_outlier_Buf.front().second;
+		radar_outlier_Buf.pop_front();
+	} else {
+		meas.radar_outlier.reset(new pcl::PointCloud<pcl::PointXYZ>());
+	}
+
 	radarBuf.pop_front();
-	radar_outlier_Buf.pop_front();
 	timeBuf.pop_front();
 
 	return true;
@@ -847,7 +861,7 @@ void processIESKF(bool gravity_update=false, bool vel_update = true)
 {
 	/*** ICP and iterated Kalman filter update ***/
 	std::vector<double> res_last(feats_down_size, 1000.0); // initial   
-	std::vector<bool> point_selected_surf(feats_down_size, true);
+	std::vector<char> point_selected_surf(feats_down_size, true);
 	pcl::PointCloud<PointType>::Ptr norm_vec(new pcl::PointCloud<PointType>(*featsDownBody));
 	Eigen::MatrixXd R_ri = T_r2i.block<3, 3>(0, 0);
 	Eigen::Vector3d p_r_ri = T_r2i.block<3, 1>(0, 3);
@@ -864,7 +878,6 @@ void processIESKF(bool gravity_update=false, bool vel_update = true)
     double angle = std::acos((trace - 1.0) / 2.0);
 	int rematch_num = 0;
 	EKF_converged_flag = true;
-	double max_pt_range = 0.0;
 	int h_size = 0;
 	int h_size_init = 0 ;
 	int second_dim = 0 ;
@@ -880,6 +893,7 @@ void processIESKF(bool gravity_update=false, bool vel_update = true)
 		if(!gravity_update){
 			laserCloudOri->clear();
 			coeffSel->clear();
+			lidar_weight.clear();
 			/** closest surface search and residual computation **/
 			#ifdef MP_EN
 				omp_set_num_threads(MP_PROC_NUM);
@@ -891,7 +905,6 @@ void processIESKF(bool gravity_update=false, bool vel_update = true)
 				PointType &pointSel_tmpt = featsDownWorld->points[i];
 				double ori_pt_dist = sqrt(pointOri_tmpt.x * pointOri_tmpt.x + pointOri_tmpt.y * pointOri_tmpt.y +
 										pointOri_tmpt.z * pointOri_tmpt.z);
-				max_pt_range = std::max(max_pt_range, ori_pt_dist);
 
 				/* transform to world frame */
 				pointAssociateToMap(&pointOri_tmpt, &pointSel_tmpt);
