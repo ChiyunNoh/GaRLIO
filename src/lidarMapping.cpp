@@ -158,6 +158,7 @@ StateGroup propagate_state;
 
 V3D last_radar_vel;
 V3D current_radar_vel;
+bool radar_velocity_valid = true;
 M3D last_rot;
 V3D current_angular_vel;
 double time_max = 0;
@@ -986,7 +987,7 @@ void processIESKF(bool gravity_update=false, bool vel_update = true)
 			/*** Computation of Measuremnt Jacobian matrix H and measurents vector ***/
 			
 			second_dim = radarCloudBody->points.size()/3;			
-			if(!vel_update) second_dim = 0;
+			if (!vel_update || !radar_velocity_valid) second_dim = 0;
 
 			/*radar data is poor*/
 			if(abs((lio_state.rot_end.transpose()*(lio_state.vel_end)).x() - current_radar_vel.x())>0.5 ||
@@ -1048,13 +1049,13 @@ void processIESKF(bool gravity_update=false, bool vel_update = true)
 				[&vel_residual](size_t i1, size_t i2) { return vel_residual(i1) < vel_residual(i2); });
 
 			//z score calculate
-			double median = vel_residual(indices[radarCloudBody->points.size()/2]);
+			double median = indices.empty() ? 0.0 : vel_residual(indices[indices.size()/2]);
 			std::vector<double> absoluteDeviations;
 			for (int i =0; i<radarCloudBody->points.size(); i++) {
 				absoluteDeviations.push_back(std::fabs(vel_residual(indices[i]) - median));
 			}
 			std::sort(absoluteDeviations.begin(), absoluteDeviations.end());
-			double mad = absoluteDeviations[radarCloudBody->points.size()/2];
+			double mad = absoluteDeviations.empty() ? 0.0 : absoluteDeviations[absoluteDeviations.size()/2];
 			for (int i =0; i<second_dim; i++) {
 				if (mad == 0) break;
 				double modifiedZ = 0.6745 * (vel_residual(indices[i]) - median) / mad;
@@ -1075,6 +1076,7 @@ void processIESKF(bool gravity_update=false, bool vel_update = true)
 			}
 		}
 		else{ //Gravity residual
+			if (!radar_velocity_valid) return;
 			h_size = 1;
 
 			double sum_dt = 0;
@@ -1461,6 +1463,8 @@ int main(int argc, char **argv)
 
 	std::string traj_save_path;
 
+	const bool strict_consensus = nh.param<bool>("radar/strict_consensus", false);
+	estimator.setStrictConsensus(strict_consensus);
 	nh.param<std::string>("common/imu_topic", imu_topic, "/imu/data");
 	nh.param<int>("mapping/max_iteration", NUM_MAX_ITERATIONS, 4);
 	nh.param<double>("mapping/cube_side_length", cube_len, 200);
@@ -1541,7 +1545,12 @@ int main(int argc, char **argv)
 		if (sync_messages(Measures)) {
 			pcl::toROSMsg(*(Measures.radar), pc2_raw_msg);
 			sensor_msgs::PointCloud2 inlier_radar_msg, outlier_radar_msg;
-			estimator.estimate(pc2_raw_msg, v_r, sigma_v_r, inlier_radar_msg, outlier_radar_msg);
+			const bool estimated = estimator.estimate(pc2_raw_msg, v_r, sigma_v_r, inlier_radar_msg, outlier_radar_msg);
+            radar_velocity_valid = !strict_consensus || (estimated && v_r.allFinite());
+            if (!radar_velocity_valid) {
+                v_r.setZero();
+                ROS_WARN_THROTTLE(5.0, "Skipping radar velocity constraints on an invalid Doppler fit");
+            }
 			
 			last_rot = lio_state.rot_end;
 			if (is_first_scan) {

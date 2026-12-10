@@ -87,6 +87,13 @@ public:
     setRansacIter();
     }
 
+  void setStrictConsensus(bool enabled)
+  {
+    strict_consensus_ = enabled;
+    config_.outlier_prob = enabled ? 0.30f : 0.05f;
+    setRansacIter();
+  }
+
   /**
    * @brief Reconfigure callback
    * @param config  has to contain RadarEgoVelocityEstimatorConfig
@@ -148,6 +155,7 @@ private:
 
   RadarEgoVelocityEstimatorConfig config_;
   uint ransac_iter_ = 0;
+  bool strict_consensus_ = false;
 };
 
 template <class ConfigContainingRadarEgoVelocityEstimatorConfig>

@@ -26,6 +26,7 @@ PointProcess::PointProcess()
     nh.param<double>("threshold/radius_radius", radius, 0.8);
     nh.param<int>("threshold/radius_min_neighbors", min_neighbors, 2);
 
+    estimator.setStrictConsensus(nh.param<bool>("radar/strict_consensus", false));
     nh.param<int>("preprocess/lidar_type", lidar_type, AVIA);
     nh.param<int>("preprocess/radar_type", radar_type, OCULII_1);
     nh.param<int>("preprocess/n_scans", N_SCANS, 16);

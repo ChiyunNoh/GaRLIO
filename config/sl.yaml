@@ -23,7 +23,7 @@ threshold:
 cov :
     LASER_POINT_COV : 0.0005
     VELOCITY_COV : 0.5
-    GRAVITY_COV : 0.002
+    GRAVITY_COV : 0.004
     
     
 preprocess:

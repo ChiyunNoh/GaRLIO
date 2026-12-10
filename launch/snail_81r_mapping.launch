@@ -1,0 +1,18 @@
+<launch>
+  <arg name="rviz" default="true" />
+  <arg name="traj_save_path" default="$(env HOME)/.ros" />
+  <arg name="velocity_cov" default="0.05" />
+  <arg name="gyr_noise" default="0.0005" />
+  <arg name="gyr_bias_noise" default="0.0000001" />
+
+  <include file="$(find garlio)/launch/snail_sl_mapping.launch">
+    <arg name="rviz" value="$(arg rviz)" />
+  </include>
+  <param name="radar/strict_consensus" value="true" />
+  <param name="cov/LASER_POINT_COV" value="0.001" />
+  <param name="cov/VELOCITY_COV" value="$(arg velocity_cov)" type="double" />
+  <param name="cov/GRAVITY_COV" value="0.005" />
+  <param name="mapping/gyr_noise" value="$(arg gyr_noise)" type="double" />
+  <param name="mapping/gyr_bias_noise" value="$(arg gyr_bias_noise)" type="double" />
+  <param name="pcd_save/traj_save_path" value="$(arg traj_save_path)" />
+</launch>

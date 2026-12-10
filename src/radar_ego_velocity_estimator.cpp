@@ -187,8 +187,8 @@ bool RadarEgoVelocityEstimator::solve3DFullRansac(const Matrix& radar_data,
   std::vector<uint> idx(radar_data.rows());
   for (uint k = 0; k < radar_data.rows(); ++k) idx[k] = k;
 
-  std::random_device rd;
-  std::mt19937 g(rd());
+  const auto seed = strict_consensus_ ? static_cast<unsigned int>(radar_data.rows()) : std::random_device{}();
+  std::mt19937 g(seed);
   
   if (radar_data.rows() >= config_.N_ransac_points)
   {
@@ -200,7 +200,7 @@ bool RadarEgoVelocityEstimator::solve3DFullRansac(const Matrix& radar_data,
 
       for (uint i = 0; i < config_.N_ransac_points; ++i) radar_data_iter.row(i) = radar_data.row(idx.at(i));
       bool rtn = solve3DFull(radar_data_iter, v_r, sigma_v_r, false);
-      if (rtn == false) ROS_INFO("Failure at solve3DFullRansac() 1");
+      if (!rtn && !strict_consensus_) ROS_INFO("Failure at solve3DFullRansac() 1");
       if (rtn)
       {
         const Vector err = (y_all - H_all * v_r).array().abs();
@@ -216,7 +216,15 @@ bool RadarEgoVelocityEstimator::solve3DFullRansac(const Matrix& radar_data,
           else
             outlier_idx.emplace_back(j);
         }
-        // if too small number of inlier detected, the error is too high, so regard outlier as inlier
+        if (strict_consensus_) {
+          // A hypothesis and its rejected points must describe the same partition.
+          if (inlier_idx.size() > inlier_idx_best.size()) {
+            inlier_idx_best.swap(inlier_idx);
+            outlier_idx_best.swap(outlier_idx);
+          }
+          continue;
+        }
+        // Keep the original outlier policy for existing configurations.
         if ( float(outlier_idx.size())/(inlier_idx.size()+outlier_idx.size()) > 0.05 )
         {
           inlier_idx.insert(inlier_idx.end(), outlier_idx.begin(), outlier_idx.end());
@@ -245,7 +253,11 @@ bool RadarEgoVelocityEstimator::solve3DFullRansac(const Matrix& radar_data,
     for (uint i = 0; i < inlier_idx_best.size(); ++i) radar_data_inlier.row(i) = radar_data.row(inlier_idx_best.at(i));
     
     bool rtn = solve3DFull(radar_data_inlier, v_r, sigma_v_r, true);
-    if (rtn == false) ROS_INFO("Failure at solve3DFullRansac() 2");
+    if (!rtn && strict_consensus_) {
+      inlier_idx_best.clear();
+      outlier_idx_best.clear();
+    }
+    if (!rtn) ROS_INFO("Failure at solve3DFullRansac() 2");
     return rtn;
   }
   ROS_INFO("Failure at solve3DFullRansac() 3");
@@ -268,39 +280,38 @@ bool RadarEgoVelocityEstimator::solve3DFull(const Matrix& radar_data,
   Eigen::JacobiSVD<Matrix> svd(HTH);
   Real cond = svd.singularValues()(0) / svd.singularValues()(svd.singularValues().size() - 1);
 
-  // cond > 1000, error occurs
-  if (1)//std::fabs(cond) < 1.0e3
-  {
-    if (config_.use_cholesky_instead_of_bdcsvd)
-    {
-      v_r = (HTH).ldlt().solve(H.transpose() * y);
-    }
-    else
-      v_r = H.bdcSvd(Eigen::ComputeThinU | Eigen::ComputeThinV).solve(y);
+  // Nearly coplanar radar bearings can give an arbitrary vertical speed.
+  if (strict_consensus_ && (!std::isfinite(cond) || cond >= 1e6 || (estimate_sigma && H.rows() <= 3)))
+    return false;
 
-    if (estimate_sigma)
+  if (config_.use_cholesky_instead_of_bdcsvd)
+  {
+    v_r = (HTH).ldlt().solve(H.transpose() * y);
+  }
+  else
+    v_r = H.bdcSvd(Eigen::ComputeThinU | Eigen::ComputeThinV).solve(y);
+
+  if (estimate_sigma)
+  {
+    const Vector e = H * v_r - y;
+    const Matrix C = (e.transpose() * e).x() * (HTH).inverse() / (H.rows() - 3);
+    sigma_v_r      = Vector3(C(0, 0), C(1, 1), C(2, 2));
+    sigma_v_r      = sigma_v_r.array();
+    if (sigma_v_r.x() >= 0.0 && sigma_v_r.y() >= 0.0 && sigma_v_r.z() >= 0.)
     {
-      const Vector e = H * v_r - y;
-      const Matrix C = (e.transpose() * e).x() * (HTH).inverse() / (H.rows() - 3);
-      sigma_v_r      = Vector3(C(0, 0), C(1, 1), C(2, 2));
-      sigma_v_r      = sigma_v_r.array();
-      if (sigma_v_r.x() >= 0.0 && sigma_v_r.y() >= 0.0 && sigma_v_r.z() >= 0.)
+      sigma_v_r = sigma_v_r.array().sqrt();
+      sigma_v_r += Vector3(config_.sigma_offset_radar_x, config_.sigma_offset_radar_y, config_.sigma_offset_radar_z);
+      if (strict_consensus_) return v_r.allFinite() && sigma_v_r.allFinite();
+      if (sigma_v_r.x() < config_.max_sigma_x && sigma_v_r.y() < config_.max_sigma_y &&
+          sigma_v_r.z() < config_.max_sigma_z)
       {
-        sigma_v_r = sigma_v_r.array().sqrt();
-        sigma_v_r += Vector3(config_.sigma_offset_radar_x, config_.sigma_offset_radar_y, config_.sigma_offset_radar_z);
-        if (sigma_v_r.x() < config_.max_sigma_x && sigma_v_r.y() < config_.max_sigma_y &&
-            sigma_v_r.z() < config_.max_sigma_z)
-        {
-          return true;
-        }
+        return true;
       }
     }
-    else
-    {
-      return true;
-    }
   }
-  //ROS_INFO("cond too large, cond = %f", cond);
-
-  return true;//return false;
+  else
+  {
+    return true;
+  }
+  return !strict_consensus_;
 }
